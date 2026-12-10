@@ -329,13 +329,13 @@ def main() -> None:
     print("Improved Model: Graph WaveNet\n")
 
     torch.manual_seed(21)
-    batch_size = 4
+    batch_size = 32
     seq_len = 12
     num_sensors = 207
     in_channels = 1
-    hidden_dim = 16
-    skip_dim = 32
-    end_dim = 64
+    hidden_dim = 32
+    skip_dim = 64
+    end_dim = 128
     out_steps = 12
     kernel_size = 2
     emb_dim = 10
@@ -343,9 +343,10 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device {device}")
 
-    batch_size = 32
-    epochs = 20
-    alpha = 1e-3
+    epochs = 50
+    alpha = 3e-3
+    epochs_wo_improvement = 0
+    early_stopping_patience = 6
 
     train = load_split("train")
     train_loader = make_loader(train, batch_size, shuffle=True)
@@ -365,7 +366,7 @@ def main() -> None:
             end_dim=end_dim,
             out_steps=out_steps,
             kernel_size=kernel_size,
-            dilations=(1,2),
+            dilations=(1,2,4,8),
             emb_dim=emb_dim,
             ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=alpha)
@@ -410,6 +411,13 @@ def main() -> None:
                 f"  Validation MAPE: {val_metrics['mape']:.2f}%\n"
                 f"  Saved: graph_wavenet_best.pt\n"
                 ) 
+        else:
+            epochs_wo_improvement += 1
+
+        if epochs_wo_improvement >= early_stopping_patience:
+            print(f"Early stopping at epoch {epoch}.")
+            break
+
     #test = load_split("test_features")
     #test_pred = predict_per_sensor(test["X"])
     #build_submission(test_pred, out_path="baseline_3_submission.csv")
