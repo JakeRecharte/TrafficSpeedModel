@@ -45,13 +45,10 @@ def make_loader(split, batch_size, shuffle):
     X = np.nan_to_num(split["X"], nan=0.0, posinf=0.0, neginf=0.0)
     Y = np.nan_to_num(split["Y"], nan=0.0, posinf=0.0, neginf=0.0)
 
-    # X: [N, 12, sensors] -> [N, 1, sensors, 12]
     X = torch.from_numpy(X).float().unsqueeze(1).permute(0, 1, 3, 2)
 
-    # Y: [N, 12, sensors] -> [N, 12, sensors, 1]
     Y = torch.from_numpy(Y).float().unsqueeze(-1)
 
-    # valid_mask: [N, sensors] -> [N, 12, sensors, 1]
     mask = torch.from_numpy(split["valid_mask"]).bool()
     mask = mask[:, None, :, None].expand_as(Y)
 
@@ -102,6 +99,99 @@ def run_epoch(model, loader, optimizer=None, device="cpu", description=""):
         progress.set_postfix(loss=f"{loss.item():.4f}")
 
     return total_loss / total_values
+
+
+def predict_test(model, test_split, batch_size, device):
+    X = np.nan_to_num(
+        test_split["X"],
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+
+    X = torch.from_numpy(X).float()
+    X = X.unsqueeze(1).permute(0, 1, 3, 2)
+
+    loader = DataLoader(
+        TensorDataset(X),
+        batch_size=batch_size,
+        shuffle=False,
+        pin_memory=(device.type == "cuda"),
+    )
+
+    predictions = []
+    model.eval()
+
+    with torch.inference_mode():
+        for (x,) in tqdm(loader, desc="Generating test predictions"):
+            x = x.to(device, non_blocking=True)
+
+            pred = model(x)
+
+            # Pred output: [batch, 12, sensors, 1]
+            # Convert to: [batch, 12, sensors]
+            pred = pred.squeeze(-1).cpu().numpy()
+            predictions.append(pred)
+
+    return np.concatenate(predictions, axis=0).astype(np.float32)
+
+
+@torch.no_grad()
+def evaluate_metrics(model, dataloader, device):
+    model.eval()
+
+    absolute_sum = 0.0
+    squared_sum = 0.0
+    value_count = 0
+
+    mape_sum = 0.0
+    mape_count = 0
+
+    for x, target, mask in tqdm(
+        dataloader,
+        desc="Evaluating",
+        leave=False,
+    ):
+        x = x.to(device, non_blocking=True)
+        target = target.to(device, non_blocking=True)
+        mask = mask.to(device, non_blocking=True)
+
+        pred = model(x)
+        error = pred - target
+
+        valid_error = error[mask]
+        valid_target = target[mask]
+
+        absolute_sum += valid_error.abs().sum().item()
+        squared_sum += (valid_error ** 2).sum().item()
+        value_count += valid_error.numel()
+
+        # MAPE is undefined when the target is zero
+        nonzero = valid_target.abs() > 1e-8
+
+        if nonzero.any():
+            percentage_error = (
+                valid_error[nonzero].abs()
+                / valid_target[nonzero].abs()
+            )
+
+            mape_sum += percentage_error.sum().item()
+            mape_count += nonzero.sum().item()
+
+    mae = absolute_sum / value_count
+    rmse = (squared_sum / value_count) ** 0.5
+
+    mape = (
+        100.0 * mape_sum / mape_count
+        if mape_count > 0
+        else float("nan")
+    )
+
+    return {
+        "mae": mae,
+        "rmse": rmse,
+        "mape": mape,
+    }
 
 
 class GatedTCNBlock(nn.Module):
@@ -253,8 +343,8 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device {device}")
 
-    batch_size = 16
-    epochs = 2
+    batch_size = 32
+    epochs = 20
     alpha = 1e-3
 
     train = load_split("train")
@@ -266,9 +356,6 @@ def main() -> None:
 
     val = load_split("validation")
     val_loader = make_loader(val, batch_size, shuffle=True)
-    #val_pred = predict_per_sensor(val["X"])
-    #print("\nValidation performance:")
-    #evaluate_predictions(val_pred)
 
     model = GraphWaveNet(
             num_sensors=num_sensors,
@@ -292,34 +379,64 @@ def main() -> None:
                 device=device,
                 description=f"Epoch {epoch}/{epochs} [train]",
                 )
-        val_loss = run_epoch(
+        val_metrics = evaluate_metrics(
                 model,
                 val_loader,
-                optimizer=optimizer,
-                device=device,
-                description=f"Epoch {epoch}/{epochs} [train]",
+                device,
                 )
-        print(
-                f"Epoch {epoch:03d}/{epochs} | "
-                f"train loss: {train_loss:.6f} | "
-                f"validation loss: {val_loss:.6f}"
-                )
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
+
+        val_mae = val_metrics["mae"]
+
+        if val_mae < best_val_loss:
+            best_val_loss = val_mae
+
             torch.save(
                 {
                     "epoch": epoch,
                     "model_state_dict": model.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
-                    "validation_loss": val_loss,
+                    "MAE ": val_mae,
+                    "RMSE": val_metrics["rmse"],
+                    "MAPE": val_metrics["mape"],
                 },
                 model_dir / "graph_wavenet_best.pt",
             )
-            print("  Saved new best model.")
 
+            print(
+                f"\nNew best model found!\n"
+                f"  Epoch: {epoch}\n"
+                f"  Validation MAE:  {val_metrics['mae']:.6f}\n"
+                f"  Validation RMSE: {val_metrics['rmse']:.6f}\n"
+                f"  Validation MAPE: {val_metrics['mape']:.2f}%\n"
+                f"  Saved: graph_wavenet_best.pt\n"
+                ) 
     #test = load_split("test_features")
     #test_pred = predict_per_sensor(test["X"])
     #build_submission(test_pred, out_path="baseline_3_submission.csv")
+    best_path = model_dir / "graph_wavenet_best.pt"
+
+    checkpoint = torch.load(
+            best_path,
+            map_location=device,
+            )
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model.to(device)
+
+    test = load_split("test_features")
+
+    test_pred = predict_test(
+        model=model,
+        test_split=test,
+        batch_size=32,
+        device=device,
+    )
+
+    build_submission(
+        test_pred,
+        out_path="graph_wavenet_submission.csv",
+    )
+
+    print("Submission created: graph_wavenet_submission.csv")
 
 
 if __name__ == "__main__":
