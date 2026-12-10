@@ -17,6 +17,9 @@ from joblib import load, dump
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.data import TensorDataset, DataLoader
+from tqdm.auto import tqdm
+
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -36,6 +39,70 @@ store_models = args.store
 model_dir = Path('models')
 if store_models:
     model_dir.mkdir(parents=True, exist_ok=True)
+
+
+def make_loader(split, batch_size, shuffle):
+    X = np.nan_to_num(split["X"], nan=0.0, posinf=0.0, neginf=0.0)
+    Y = np.nan_to_num(split["Y"], nan=0.0, posinf=0.0, neginf=0.0)
+
+    # X: [N, 12, sensors] -> [N, 1, sensors, 12]
+    X = torch.from_numpy(X).float().unsqueeze(1).permute(0, 1, 3, 2)
+
+    # Y: [N, 12, sensors] -> [N, 12, sensors, 1]
+    Y = torch.from_numpy(Y).float().unsqueeze(-1)
+
+    # valid_mask: [N, sensors] -> [N, 12, sensors, 1]
+    mask = torch.from_numpy(split["valid_mask"]).bool()
+    mask = mask[:, None, :, None].expand_as(Y)
+
+    dataset = TensorDataset(X, Y, mask)
+    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle)
+
+
+def masked_mae(pred, target, mask):
+    errors = torch.abs(pred - target)
+    valid_errors = errors[mask]
+
+    if valid_errors.numel() == 0:
+        raise ValueError("Batch contains no valid target values.")
+
+    return valid_errors.mean()
+
+
+def run_epoch(model, loader, optimizer=None, device="cpu", description=""):
+    training = optimizer is not None
+    model.train(training)
+
+    total_loss = 0.0
+    total_values = 0
+
+    progress = tqdm(loader, desc=description, leave=False)
+
+    for x, y, mask in progress:
+        x = x.to(device)
+        y = y.to(device)
+        mask = mask.to(device)
+
+        if training:
+            optimizer.zero_grad(set_to_none=True)
+
+        with torch.set_grad_enabled(training):
+            pred = model(x)
+            loss = masked_mae(pred, y, mask)
+
+            if training:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                optimizer.step()
+
+        count = mask.sum().item()
+        total_loss += loss.item() * count
+        total_values += count
+
+        progress.set_postfix(loss=f"{loss.item():.4f}")
+
+    return total_loss / total_values
+
 
 class GatedTCNBlock(nn.Module):
     """Temporal Convolutional Network(TCN) inspired by Google's WaveNet.
@@ -183,25 +250,25 @@ def main() -> None:
     kernel_size = 2
     emb_dim = 10
 
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device {device}")
+
+    batch_size = 16
+    epochs = 2
+    alpha = 1e-3
+
     train = load_split("train")
+    train_loader = make_loader(train, batch_size, shuffle=True)
     #fit_per_sensor_models(train["X"], train["Y"], train["valid_mask"])
     #print(f"Fitted independent random forest models (one per sensor).")
     # x = torch.randn(batch_size, in_channels, num_sensors, seq_len)
     # y = torch.randn(batch_size, out_steps, num_sensors, 1)
-    X_np = train["X"][:batch_size]
-    Y_np = train["Y"][:batch_size]
-    valid_np = train["valid_mask"][:batch_size]
-    X_np = np.nan_to_num(X_np, nan=0.0)
-    Y_np = np.nan_to_num(Y_np, nan=0.0)
 
-    x = torch.as_tensor(X_np, dtype=torch.float32)
-    x = x.unsqueeze(1).permute(0, 1, 3, 2)
-
-    y = torch.as_tensor(Y_np, dtype=torch.float32)
-    y = y.unsqueeze(-1)
-
-    loss_mask = torch.as_tensor(valid_np, dtype=torch.bool)
-    loss_mask = loss_mask[:, None, :, None].expand_as(y)
+    val = load_split("validation")
+    val_loader = make_loader(val, batch_size, shuffle=True)
+    #val_pred = predict_per_sensor(val["X"])
+    #print("\nValidation performance:")
+    #evaluate_predictions(val_pred)
 
     model = GraphWaveNet(
             num_sensors=num_sensors,
@@ -213,30 +280,42 @@ def main() -> None:
             kernel_size=kernel_size,
             dilations=(1,2),
             emb_dim=emb_dim,
+            ).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=alpha)
+    best_val_loss = float("inf")
+
+    for epoch in range(1, epochs + 1):
+        train_loss = run_epoch(
+                model,
+                train_loader,
+                optimizer=optimizer,
+                device=device,
+                description=f"Epoch {epoch}/{epochs} [train]",
+                )
+        val_loss = run_epoch(
+                model,
+                val_loader,
+                optimizer=optimizer,
+                device=device,
+                description=f"Epoch {epoch}/{epochs} [train]",
+                )
+        print(
+                f"Epoch {epoch:03d}/{epochs} | "
+                f"train loss: {train_loss:.6f} | "
+                f"validation loss: {val_loss:.6f}"
+                )
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "validation_loss": val_loss,
+                },
+                model_dir / "graph_wavenet_best.pt",
             )
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-    model.train()
-    optimizer.zero_grad()
-
-    #val = load_split("validation")
-    #val_pred = predict_per_sensor(val["X"])
-    #print("\nValidation performance:")
-    #evaluate_predictions(val_pred)
-    pred = model(x)
-    assert torch.isfinite(pred).all(), "Model output contains NaN or inf"
-
-    absolute_error = torch.abs(pred - y)
-    valid_error = absolute_error[loss_mask]
-    assert valid_error.numel() > 0, "No valid target values in this batch"
-
-    loss = valid_error.mean() 
-    assert torch.isfinite(loss), "Loss is not finite"
-
-    loss.backward()
-    optimizer.step()
-
-    print(f"Dry run passed. Prediction shape: {pred.shape}")
-    print(f"Masked L1 loss: {loss.item():.6f}")
+            print("  Saved new best model.")
 
     #test = load_split("test_features")
     #test_pred = predict_per_sensor(test["X"])
