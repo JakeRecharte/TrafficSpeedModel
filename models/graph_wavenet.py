@@ -17,6 +17,7 @@ from joblib import load, dump
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from starter_code.load_data import load_split  # noqa: E402
@@ -50,13 +51,14 @@ class GatedTCNBlock(nn.Module):
     """
     def __init__(self, channels, kernel_size=2, dilation=1):
         super().__init__()
+
+        self.left_padding = (kernel_size - 1) * dilation
         self.filter_conv = nn.Conv2d(
             in_channels=channels,
             out_channels=channels,
             kernel_size=(1, kernel_size),
             dilation=(1, dilation),
             )
-        
         self.gate_conv = nn.Conv2d(
             in_channels=channels,
             out_channels=channels,
@@ -65,6 +67,8 @@ class GatedTCNBlock(nn.Module):
             )
 
     def forward(self, x):
+        # must be padded because convolutions shrink the dimensions
+        x = F.pad(x, (self.left_padding, 0, 0, 0))
         filt = torch.tanh(self.filter_conv(x))
         gate = torch.sigmoid(self.gate_conv(x))
         return filt * gate
@@ -81,20 +85,22 @@ class SpatialGCNBlock(nn.Module):
     """
     def __init__(self, channels, num_sensors, emb_dim=4):
         super().__init__()
-        self.nodeVec1 = nn.Parameter(torch.rand(num_sensors, emb_dim))
-        self.nodeVec2 = nn.Parameter(torch.rand(emb_dim, num_sensors))
+        self.num_sensors = num_sensors
 
-        self.mlp = nn.Conv2d(channels * 2, channels, kernel_size=(1,1))
+        # learned node embeddings used to construct a A_adaptive
+        self.nodeVec1 = nn.Parameter(torch.rand(num_sensors, emb_dim) * 0.1)
+        self.nodeVec2 = nn.Parameter(torch.rand(emb_dim, num_sensors) * 0.1)
+
+        self.mlp = nn.Conv2d(in_channels=channels, out_channels=channels, kernel_size=(1,1))
 
     def _propagate(self, x, adj):
         return torch.einsum("ncvt,wv->ncwt", x, adj).contiguous()
+        #return torch.einsum("bcvt,wv->bcwt", x, adj).contiguous()
 
-    def forward(self, x, fixed_adj):
+    def forward(self, x):
         adp_adj = F.softmax(F.relu(self.nodeVec1 @ self.nodeVec2), dim=1)
-        h_fixed = self._propagate(x, fixed_adj)
-        h_adp = self._propagate(x, adp_adj)
-        combined = torch.cat([h_fixed, h_adp], dim=1)
-        return self.mlp(combined)
+        prop = self._propagate(x, adp_adj)
+        return self.mlp(prop)
 
 
 class GraphWaveNet(nn.Module):
@@ -123,15 +129,15 @@ class GraphWaveNet(nn.Module):
         self.skip_convs = nn.ModuleList()
 
         for f in dilations:
-            self.tcn_blocks.append(GatedTCNBlock(hidden_dim, kernel_size=kernel_size, dilation=d))
-            self.gcn_blocks.append(SpatialGCNBlock(hidden_dim, num_sensors=num_sensors, emb_dim=emb_dum))
+            self.tcn_blocks.append(GatedTCNBlock(hidden_dim, kernel_size=kernel_size, dilation=f))
+            self.gcn_blocks.append(SpatialGCNBlock(hidden_dim, num_sensors=num_sensors, emb_dim=emb_dim))
             self.skip_convs.append(nn.Conv2d(hidden_dim, skip_dim, kernel_size=(1,1)))
 
         # Output head
         self.end_conv_1 = nn.Conv2d(skip_dim, end_dim, kernel_size=(1,1))
         self.end_conv_2 = nn.Conv2d(end_dim, out_steps, kernel_size=(1,1))
 
-    def forward(self, x: torch.Tensor, fixed_adj: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.start_conv(x)
         skip_sum = None
 
@@ -147,9 +153,9 @@ class GraphWaveNet(nn.Module):
             if skip_sum is None:
                 skip_sum = skip_feat
             else:
-                skip_sum = skip_sump[:, :, :, -t_new:] + skip_feat
+                skip_sum = skip_sum[:, :, :, -t_new:] + skip_feat
 
-            h = gcn(h, fixed_adj)
+            h = gcn(h)
 
             h = h + residual[:, :, :, -t_new:]
 
@@ -162,86 +168,75 @@ class GraphWaveNet(nn.Module):
         return out[:, :, :, -1:]
 
 
-def fit_per_sensor_models(X_train: np.ndarray, Y_train: np.ndarray, valid_mask: np.ndarray):
-    """X_train, Y_train: [num_samples, 12, num_sensors]. Returns one fitted model per sensor.
-
-    Rows where `valid_mask[:, s]` is False overlapped a long missing-data gap
-    for that sensor (X/Y contain NaN there) and are excluded from that
-    sensor's training set.
-    """
-    num_sensors = X_train.shape[2]
-    for s in range(num_sensors):
-        rows = valid_mask[:, s]
-        model = RandomForestRegressor(
-            n_estimators=100,
-            max_depth=10,
-            max_features="sqrt",
-            min_samples_leaf=2,
-            n_jobs=-1,
-            random_state=42)
-        model.fit(X_train[rows, :, s], Y_train[rows, :, s])
-        dump(model, model_dir / f"sensor_{s}.joblib", compress=3)
-        del model
-        gc.collect()
-        print("Finished sensor ", s)
-
-
-def predict_per_sensor(X: np.ndarray) -> np.ndarray:
-    """Predicts for every row.
-
-    Rows whose input overlapped a long gap are filled with 0.0 purely so
-    `.predict()` (which rejects NaN) doesn't raise; those specific
-    predictions are never used, since sample_submission.csv never asks for
-    an excluded (sample, sensor) pair.
-    """
-    num_samples, _, num_sensors = X.shape
-    forecast_horizon = 12
-    preds = np.empty((num_samples, forecast_horizon, num_sensors), dtype=np.float32)
-    X_safe = np.nan_to_num(X, nan=0.0)
-    for s in range(X.shape[2]):
-        model = load(model_dir/f"sensor_{s}.joblib")
-        preds[:, :, s] = model.predict(X_safe[:, :, s])
-        del model
-    return preds
-
-
 def main() -> None:
     print("Improved Model: Graph WaveNet\n")
 
     torch.manual_seed(21)
     batch_size = 4
-    num_sensors = 6
-    in_channels = 2
     seq_len = 12
-    out_steps = 12
+    num_sensors = 207
+    in_channels = 1
     hidden_dim = 16
+    skip_dim = 32
+    end_dim = 64
+    out_steps = 12
+    kernel_size = 2
+    emb_dim = 10
 
-    #train = load_split("train")
+    train = load_split("train")
     #fit_per_sensor_models(train["X"], train["Y"], train["valid_mask"])
     #print(f"Fitted independent random forest models (one per sensor).")
-    x = torch.randn(batch_size, in_channels, num_sensors, seq_len)
-    target = torch.randn(batch_size, out_steps, num_sensors, 1)
-    fixed_adj = torch.eye(num_sensors)
+    # x = torch.randn(batch_size, in_channels, num_sensors, seq_len)
+    # y = torch.randn(batch_size, out_steps, num_sensors, 1)
+    X_np = train["X"][:batch_size]
+    Y_np = train["Y"][:batch_size]
+    valid_np = train["valid_mask"][:batch_size]
+    X_np = np.nan_to_num(X_np, nan=0.0)
+    Y_np = np.nan_to_num(Y_np, nan=0.0)
+
+    x = torch.as_tensor(X_np, dtype=torch.float32)
+    x = x.unsqueeze(1).permute(0, 1, 3, 2)
+
+    y = torch.as_tensor(Y_np, dtype=torch.float32)
+    y = y.unsqueeze(-1)
+
+    loss_mask = torch.as_tensor(valid_np, dtype=torch.bool)
+    loss_mask = loss_mask[:, None, :, None].expand_as(y)
 
     model = GraphWaveNet(
             num_sensors=num_sensors,
             in_channels=in_channels,
             hidden_dim=hidden_dim,
-            skip_dim=32,
-            end_dim=64,
+            skip_dim=skip_dim,
+            end_dim=end_dim,
             out_steps=out_steps,
-            kernel_size=2,
+            kernel_size=kernel_size,
             dilations=(1,2),
-            emb_dim=4,
+            emb_dim=emb_dim,
             )
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    model.train()
+    optimizer.zero_grad()
 
     #val = load_split("validation")
     #val_pred = predict_per_sensor(val["X"])
     #print("\nValidation performance:")
     #evaluate_predictions(val_pred)
-    pred = model(x, fixed_adj)
-    loss = F.l1_loss(pred, target)
+    pred = model(x)
+    assert torch.isfinite(pred).all(), "Model output contains NaN or inf"
+
+    absolute_error = torch.abs(pred - y)
+    valid_error = absolute_error[loss_mask]
+    assert valid_error.numel() > 0, "No valid target values in this batch"
+
+    loss = valid_error.mean() 
+    assert torch.isfinite(loss), "Loss is not finite"
+
     loss.backward()
+    optimizer.step()
+
+    print(f"Dry run passed. Prediction shape: {pred.shape}")
+    print(f"Masked L1 loss: {loss.item():.6f}")
 
     #test = load_split("test_features")
     #test_pred = predict_per_sensor(test["X"])
