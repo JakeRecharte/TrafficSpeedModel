@@ -410,7 +410,8 @@ def main() -> None:
                 f"  Validation RMSE: {val_metrics['rmse']:.6f}\n"
                 f"  Validation MAPE: {val_metrics['mape']:.2f}%\n"
                 f"  Saved: graph_wavenet_best.pt\n"
-                ) 
+                )
+            epochs_wo_improvement = 0
         else:
             epochs_wo_improvement += 1
 
