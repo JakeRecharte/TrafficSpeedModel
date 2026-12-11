@@ -15,11 +15,12 @@ instructor_private/
 *.token
 
 # Student submission / experiment artifacts (but NOT the released
-# data/sample_submission.csv, which defines required Ids -- these patterns
-# match the exact filename "submission.csv" or "baseline_*_submission.csv"
-# anywhere in the tree, never "sample_submission.csv")
+# data/sample_submission.csv, which defines required Ids). These model
+# outputs are large (~58 MB each) and should not be versioned. The negation
+# keeps the released sample_submission.csv tracked anywhere in the tree.
 submission.csv
-baseline_*_submission.csv
+*_submission.csv
+!sample_submission.csv
 outputs/
 *.pt
 *.pth
