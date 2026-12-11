@@ -69,7 +69,14 @@ class GRUEncoderDecoder(nn.Module):
         y: torch.Tensor | None = None,
         teacher_forcing_ratio: float = 0.0,
     ) -> torch.Tensor:
-        """
+        """Encode the input sequence, then decode `forecast_horizon` steps.
+
+        The encoder reads all 12 history steps and returns its final hidden
+        state. The decoder is seeded with the last observed step and predicts
+        one step at a time, feeding each prediction back in as the next input.
+        During training, with probability `teacher_forcing_ratio`, the true
+        value `y` is fed instead of the prediction (teacher forcing). Returns
+        [batch, forecast_horizon, num_sensors].
         """
 
         _, hidden = self.encoder(x)
@@ -108,7 +115,11 @@ def masked_mae(
     y: torch.Tensor,
     valid_mask: torch.Tensor,
 ) -> torch.Tensor:
-    """
+    """Mean absolute error over valid entries only.
+
+    `valid_mask` is [batch, num_sensors]; it is broadcast across the forecast
+    horizon so that (sample, sensor) pairs flagged as missing are dropped from
+    the loss.
     """
 
     mask = valid_mask.unsqueeze(1).expand_as(y)
@@ -119,7 +130,10 @@ def masked_mae(
 
 
 def calculate_normalization_stats(train_x: np.ndarray):
-    """
+    """Per-sensor mean and std over the training inputs (NaNs ignored).
+
+    std is floored at 1e-3 so a sensor with (near) constant speed never causes
+    a divide-by-zero during normalization.
     """
 
     means = np.nanmean(train_x, axis=(0, 1))
@@ -138,6 +152,8 @@ def normalize_array(
     means: np.ndarray,
     stds: np.ndarray,
 ):
+    """Per-sensor z-score. NaN -> 0, which equals the sensor mean once
+    normalized, so missing readings are not mistaken for a 0 mph jam."""
     values = (values - means) / stds
     return np.nan_to_num(values, nan=0.0).astype(np.float32)
 
@@ -151,7 +167,11 @@ def predict(
         device: torch.device,
         batch_size: int = 256,
         ) -> np.ndarray:
-    """
+    """Predict in mph for raw inputs `x` [num_samples, 12, num_sensors].
+
+    Normalizes the inputs, runs the model in batches with teacher forcing off,
+    then denormalizes the predictions back to mph and clips negative speeds to
+    0. Returns [num_samples, forecast_horizon, num_sensors].
     """
 
     x_normalized = normalize_array(x, means, stds)

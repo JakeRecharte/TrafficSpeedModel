@@ -112,6 +112,11 @@ def build_distance_adjacency(metadata_csv, threshold: float = 0.1) -> np.ndarray
 
 
 def make_loader(split, batch_size, shuffle, means, stds):
+    """DataLoader yielding (input, normalized target, mask) batches.
+
+    The per-sample valid_mask [n, S] is broadcast to the target's
+    [n, 12, S, 1] shape so masked_mae can drop missing (sample, sensor) pairs.
+    """
     X = build_input_tensor(split, means, stds)
     Y = normalize_array(split["Y"], means, stds)
     Y = torch.from_numpy(Y).float().unsqueeze(-1)
@@ -124,6 +129,8 @@ def make_loader(split, batch_size, shuffle, means, stds):
 
 
 def masked_mae(pred, target, mask):
+    """Mean absolute error over the entries where `mask` is True (the training
+    loss). Raises if a batch has no valid targets."""
     errors = torch.abs(pred - target)
     valid_errors = errors[mask]
 
@@ -134,6 +141,11 @@ def masked_mae(pred, target, mask):
 
 
 def run_epoch(model, loader, optimizer=None, device="cpu", description=""):
+    """Run one pass over `loader`, returning the value-weighted mean masked MAE.
+
+    Passing an `optimizer` puts the model in train mode and does the
+    backward/clip/step; leaving it None runs a no-grad evaluation pass.
+    """
     training = optimizer is not None
     model.train(training)
 
@@ -169,6 +181,11 @@ def run_epoch(model, loader, optimizer=None, device="cpu", description=""):
 
 
 def predict_test(model, test_split, batch_size, device, means, stds):
+    """Predict for a split and return speeds in mph, [n, 12, num_sensors].
+
+    Builds the input tensor, runs the model batched with no gradients, then
+    denormalizes and clips to the observed 0-70 mph range.
+    """
     X = build_input_tensor(test_split, means, stds)
 
     loader = DataLoader(
@@ -201,6 +218,12 @@ def predict_test(model, test_split, batch_size, device, means, stds):
 
 @torch.no_grad()
 def evaluate_metrics(model, dataloader, device):
+    """Compute MAE, RMSE and MAPE over the masked entries of `dataloader`.
+
+    Values are accumulated across batches so the result matches scoring over
+    the whole split at once. MAPE skips near-zero targets, where it is
+    undefined. Operates in normalized units (whatever the loader yields).
+    """
     model.eval()
 
     absolute_sum = 0.0
@@ -300,6 +323,13 @@ class SpatialGCNBlock(nn.Module):
     Where the TCN handles the temporal aspect of the data, this GCN handles the
     spacial component, and shares that information between "connected" sensors.
 
+    It diffuses over two graphs and sums the result: a fixed distance graph
+    A_dist (built from sensor lat/lon, passed in and held as a buffer) and a
+    learned adaptive graph softmax(relu(nodeVec1 @ nodeVec2)). The fixed graph
+    injects road-network proximity the model can't see from speeds alone,
+    while the adaptive graph learns connections not explained by distance. A
+    1x1 conv (self.mlp) then mixes the diffused channels.
+
     The implementation of Graph WaveNet by Wu et al. uses Einstein summation (torch.einsum)
     which handles the multi-dimensional matrix multiplicaiton.
     """
@@ -331,6 +361,15 @@ class SpatialGCNBlock(nn.Module):
 
 
 class GraphWaveNet(nn.Module):
+    """Full Graph WaveNet: stacked spatial-temporal layers over all sensors.
+
+    A 1x1 start conv lifts the input channels to hidden_dim. Then for each
+    dilation it applies a gated TCN (time) and a spatial GCN (sensors) with a
+    residual connection, while a per-layer skip connection accumulates into a
+    skip sum. A two-layer 1x1 output head turns that into `out_steps`
+    predictions per sensor. Input is [n, in_channels, num_sensors, 12];
+    output is [n, out_steps, num_sensors, 1].
+    """
     def __init__(
             self,
             num_sensors: int,
@@ -366,6 +405,9 @@ class GraphWaveNet(nn.Module):
         self.end_conv_2 = nn.Conv2d(end_dim, out_steps, kernel_size=(1,1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Each TCN shrinks the time dimension, so skip features and residuals
+        # are sliced to the latest t_new steps (-t_new:) before being added,
+        # keeping the time axes aligned. The head then reads the final step.
         h = self.start_conv(x)
         skip_sum = None
 
