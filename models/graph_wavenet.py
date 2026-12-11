@@ -7,12 +7,8 @@ Run:
 """
 from __future__ import annotations
 
-import gc
-import argparse
-
 import sys
 from pathlib import Path
-from joblib import load, dump
 
 import torch
 import torch.nn as nn
@@ -27,18 +23,10 @@ from starter_code.load_data import load_split  # noqa: E402
 from starter_code.evaluate_validation import evaluate_predictions  # noqa: E402
 from starter_code.create_submission import build_submission  # noqa: E402
 
-
-parser = argparse.ArgumentParser(description="Set flags via CLI.")
-parser.add_argument(
-    "-s", "--store",
-    action="store_true",
-    help="Enable model storage"
-)
-args = parser.parse_args()
-store_models = args.store
-model_dir = Path('models')
-if store_models:
-    model_dir.mkdir(parents=True, exist_ok=True)
+# All paths are built from files location so script works regardless of current working directory
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MODEL_DIR = REPO_ROOT / 'models'
+OUTPUT_DIR = REPO_ROOT / 'outputs'/ 'graph_wavenet'
 
 
 def make_loader(split, batch_size, shuffle):
@@ -356,7 +344,7 @@ def main() -> None:
     # y = torch.randn(batch_size, out_steps, num_sensors, 1)
 
     val = load_split("validation")
-    val_loader = make_loader(val, batch_size, shuffle=True)
+    val_loader = make_loader(val, batch_size, shuffle=False)
 
     model = GraphWaveNet(
             num_sensors=num_sensors,
@@ -396,11 +384,11 @@ def main() -> None:
                     "epoch": epoch,
                     "model_state_dict": model.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
-                    "MAE ": val_mae,
+                    "MAE": val_mae,
                     "RMSE": val_metrics["rmse"],
                     "MAPE": val_metrics["mape"],
                 },
-                model_dir / "graph_wavenet_best.pt",
+                MODEL_DIR / "graph_wavenet_best.pt",
             )
 
             print(
@@ -419,10 +407,8 @@ def main() -> None:
             print(f"Early stopping at epoch {epoch}.")
             break
 
-    #test = load_split("test_features")
-    #test_pred = predict_per_sensor(test["X"])
-    #build_submission(test_pred, out_path="baseline_3_submission.csv")
-    best_path = model_dir / "graph_wavenet_best.pt"
+
+    best_path = MODEL_DIR / "graph_wavenet_best.pt"
 
     checkpoint = torch.load(
             best_path,
@@ -431,18 +417,34 @@ def main() -> None:
     model.load_state_dict(checkpoint["model_state_dict"])
     model.to(device)
 
-    test = load_split("test_features")
+    # Validation Metrics
 
+    val_pred = predict_test(
+        model=model,
+        test_split=val,
+        batch_size=32,
+        device=device,
+    )
+
+    print("\nValidation performance(official metrics):")
+    evaluate_predictions(val_pred)
+    for h, minutes in [(0, 5), (2, 15), (5, 30), (11, 60)]:
+        err = np.abs(val_pred[:, h, :] - val["Y"][:, h, :])[val["valid_mask"]]
+        print(f"    MAE @ {minutes:2d} min: {err.mean():.4f}")
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    np.save(OUTPUT_DIR / "gwn_val_pred.npy", val_pred)
+
+    test = load_split("test_features")
+    
     test_pred = predict_test(
         model=model,
         test_split=test,
         batch_size=32,
         device=device,
     )
-
     build_submission(
         test_pred,
-        out_path="graph_wavenet_submission.csv",
+        out_path=REPO_ROOT / "graph_wavenet_submission.csv"
     )
 
     print("Submission created: graph_wavenet_submission.csv")

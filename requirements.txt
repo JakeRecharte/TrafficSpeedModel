@@ -3,6 +3,11 @@ pandas>=2.0
 scikit-learn>=1.3
 matplotlib>=3.7
 jupyter>=1.0
+joblib>=1.3
+tqdm>=4.65
 
-# Optional: only required if you build a PyTorch-based deep learning model.
-# torch>=2.1
+# Required for the Graph WaveNet / GRU deep-learning models.
+# On this Windows machine with the RTX 5060 Ti, install the CUDA 12.8 build:
+#   uv pip install torch --index-url https://download.pytorch.org/whl/cu128
+# On Mac (no CUDA) a plain `pip install torch` gives the CPU build.
+torch>=2.1
