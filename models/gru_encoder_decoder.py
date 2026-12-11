@@ -76,7 +76,7 @@ class GRUEncoderDecoder(nn.Module):
 
         decoder_input = x[:, -1:, :]
 
-        pred = []
+        preds = []
 
         for step in range(self.forecast_horizon):
             decoder_output, hidden = self.decoder(
@@ -88,7 +88,7 @@ class GRUEncoderDecoder(nn.Module):
                 decoder_output[:, -1, :]
             )
 
-            pred.append(pred.unsqueeze(1))
+            preds.append(pred.unsqueeze(1))
 
             use_teacher_forcing = (
                 y is not None
@@ -100,7 +100,7 @@ class GRUEncoderDecoder(nn.Module):
             else:
                 decoder_input = pred.unsqueeze(1)
 
-        return torch.cat(pred, dim=1)
+        return torch.cat(preds, dim=1)
 
 
 def masked_mae(
