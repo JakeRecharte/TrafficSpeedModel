@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import copy
+import io
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 
 import numpy as np
@@ -278,6 +280,7 @@ def main():
     )
 
     best_validation_mae = float("inf")
+    best_validation_metrics = None
     best_state = None
 
     for epoch in range(args.epochs):
@@ -333,25 +336,28 @@ def main():
             device=device,
         )
 
-        validation_metrics = evaluate_predictions(
-            validation_predictions
-        )
+        # Keep the helper's normal output suppressed during training so that
+        # metrics are printed only when a new best model is found.
+        with redirect_stdout(io.StringIO()):
+            validation_metrics = evaluate_predictions(
+                validation_predictions
+            )
 
         validation_mae = validation_metrics["MAE"]
 
         scheduler.step(validation_mae)
 
-        print(
-            f"Epoch {epoch + 1:03d}/{args.epochs} | "
-            f"Train normalized MAE: {train_mae_normalized:.4f} | "
-            f"Validation MAE: {validation_mae:.4f} | "
-            f"RMSE: {validation_metrics['RMSE']:.4f} | "
-            f"MAPE: {validation_metrics['MAPE']:.4f}%"
-        )
-
         if validation_mae < best_validation_mae:
             best_validation_mae = validation_mae
+            best_validation_metrics = validation_metrics.copy()
             best_state = copy.deepcopy(model.state_dict())
+
+            print(
+                f"New best model at epoch {epoch + 1}: "
+                f"MAE={validation_metrics['MAE']:.4f}, "
+                f"RMSE={validation_metrics['RMSE']:.4f}, "
+                f"MAPE={validation_metrics['MAPE']:.4f}%"
+            )
 
             torch.save(
                 {
@@ -363,11 +369,17 @@ def main():
                 "best_gru_encoder_decoder.pt",
             )
 
-            print("New best model saved.")
+            print("Best model saved.")
 
     # Restore best model
     if best_state is not None:
         model.load_state_dict(best_state)
+
+    if best_validation_metrics is not None:
+        print("\nFinal best validation metrics:")
+        print(f"MAE : {best_validation_metrics['MAE']:.4f}")
+        print(f"RMSE: {best_validation_metrics['RMSE']:.4f}")
+        print(f"MAPE: {best_validation_metrics['MAPE']:.4f}%")
 
     test_predictions = predict(
         model=model,
