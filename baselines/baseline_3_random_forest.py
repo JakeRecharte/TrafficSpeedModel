@@ -41,8 +41,34 @@ from starter_code.load_data import load_split  # noqa: E402
 from starter_code.evaluate_validation import evaluate_predictions  # noqa: E402
 from starter_code.create_submission import build_submission  # noqa: E402
 
+def time_features(timestamps: np.ndarray) -> np.ndarray:
+    """[num_samples, 3]: time of day as sin/cos, plus a weekend flag.
+
+    `timestamps` is the time of the last input step (same as working.ipynb).
+    sin/cos make 11:55 pm and 12:00 am end up next to each other.
+    """
+    day = timestamps.astype("datetime64[D]").astype(int)
+    minutes = timestamps.astype("datetime64[m]").astype(int)
+    angle = 2 * np.pi * minutes /1440
+    weekday = (day.astype(int) + 3) % 7
+    weekend = (weekday >=5).astype(np.float32)
+    return np.stack([np.sin(angle), np.cos(angle), weekend], axis=1).astype(np.float32)
+
+def build_features(X_s: np.ndarray, time_feats: np.ndarray) -> np.ndarray:
+    """Feature matrix for one sensor.
+
+    X_s: [num_samples, 12] that sensor's past speeds. Returns [num_samples, 29]:
+    12 past speeds, 11 changes between consecutive readings, rolling means over
+    the last 15 / 30 / 60 minutes, and the 3 time features.
+    """
+    diffs = np.diff(X_s, axis=1)
+    rolling = np.column_stack([X_s[:, -3:].mean(axis=1),
+                               X_s[:, -6:].mean(axis=1),
+                               X_s.mean(axis=1)])
+    return np.hstack([X_s, diffs, rolling, time_feats])
 def fit_and_predict(X_train: np.ndarray, Y_train: np.ndarray, valid_mask: np.ndarray,
                     X_val: np.ndarray, X_test: np.ndarray,
+                    train_time: np.ndarray, val_time: np.ndarray, test_time: np.ndarray,
                     store_models: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Fits one random forest per sensor and predicts validation and test with it.
 
@@ -71,9 +97,9 @@ def fit_and_predict(X_train: np.ndarray, Y_train: np.ndarray, valid_mask: np.nda
             n_jobs=-1,
             random_state=42
         )
-        model.fit(X_train[rows, :, s], Y_train[rows, :, s])
-        val_pred[:, :, s] = model.predict(X_val[:, :, s])
-        test_pred[:, :, s] = model.predict(X_test[:, :, s])
+        model.fit(build_features(X_train[rows, :, s], train_time[rows]), Y_train[rows, :, s])
+        val_pred[:, :, s] = model.predict(build_features(X_val[:, :, s], val_time))
+        test_pred[:, :, s] = model.predict(build_features(X_test[:, :, s], test_time))
         if store_models:
             dump(model, model_dir/f"sensor_{s}.joblib", compress=3)
         del model
@@ -112,6 +138,8 @@ def main() -> None:
     val_pred, test_pred = fit_and_predict(
         train["X"], train["Y"], train["valid_mask"],
         fill_missing(val["X"], sensor_mean), fill_missing(test["X"], sensor_mean),
+        time_features(train["timestamps"]), time_features(val["timestamps"]),
+        time_features(test["timestamps"]),
         store_models=args.store)
     print("Fitted independent random forest models (one per sensor).")
 
@@ -121,6 +149,11 @@ def main() -> None:
 
     print("\nValidation performance:")
     evaluate_predictions(val_pred)
+
+    # MAE at the horizons promised in the proposal (5 / 15 / 30 / 60 min).
+    for h, minutes in [(0, 5), (2, 15), (5, 30), (11, 60)]:
+        err = np.abs(val_pred[:, h, :] - val["Y"][:, h, :])[val["valid_mask"]]
+        print(f"    MAE @ {minutes:2d} min: {err.mean():.4f}")
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     np.save(OUTPUT_DIR / "rf_val_pred.npy", val_pred)
