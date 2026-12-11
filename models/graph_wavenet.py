@@ -45,12 +45,75 @@ def normalize_array(values, means, stds):
     return np.nan_to_num(values, nan=0.0).astype(np.float32)
 
 
+def time_channels(timestamps: np.ndarray) -> np.ndarray:
+    """Per-input-step time features: [n, 3, 12] = (tod_sin, tod_cos, weekend).
+
+    `timestamps` is the datetime of the LAST input step. The 12 input steps are
+    5 min apart, so step k has minute-of-day = last_minute + 5*(k-11), matching
+    the notebook's `step_min = minutes + 5*arange(-11, 1)`. sin/cos make 23:55
+    and 00:00 adjacent; the weekend flag is constant across the 12 steps.
+    """
+    minute_of_day = timestamps.astype("datetime64[m]").astype(np.int64) % 1440
+    step_min = minute_of_day[:, None] + 5 * np.arange(-11, 1)[None, :]  # [n, 12]
+    angle = 2 * np.pi * step_min / 1440.0
+    tod_sin = np.sin(angle)
+    tod_cos = np.cos(angle)
+
+    day = timestamps.astype("datetime64[D]").astype(np.int64)
+    weekday = (day + 3) % 7  # 1970-01-01 was a Thursday -> Monday == 0
+    weekend = (weekday >= 5).astype(np.float32)[:, None] * np.ones(
+        (1, step_min.shape[1]), np.float32
+    )
+
+    feats = np.stack([tod_sin, tod_cos, weekend], axis=1)  # [n, 3, 12]
+    return feats.astype(np.float32)
+
+
+def build_input_tensor(split, means, stds) -> torch.Tensor:
+    """Model input [n, 1 + 3, num_sensors, 12]: the normalized speed channel
+    plus the 3 time-feature channels broadcast across all sensors."""
+    X = normalize_array(split["X"], means, stds)                      # [n, 12, S]
+    X = torch.from_numpy(X).float().unsqueeze(1).permute(0, 1, 3, 2)  # [n, 1, S, 12]
+
+    num_sensors = X.shape[2]
+    tc = torch.from_numpy(time_channels(split["timestamps"]))         # [n, 3, 12]
+    tc = tc[:, :, None, :].expand(-1, -1, num_sensors, -1)            # [n, 3, S, 12]
+
+    return torch.cat([X, tc], dim=1)                                  # [n, 4, S, 12]
+
+
+def build_distance_adjacency(metadata_csv, threshold: float = 0.1) -> np.ndarray:
+    """Row-normalized distance graph A_dist [S, S] from sensor lat/lon.
+
+    w_ij = exp(-(d_ij / sigma)^2), sigma = std of the pairwise haversine
+    distances; weights below `threshold` are zeroed, then each row is
+    normalized to sum to 1. A_dist[w, v] is the weight flowing from v into w,
+    matching the einsum convention in SpatialGCNBlock._propagate.
+    """
+    import pandas as pd
+
+    meta = pd.read_csv(metadata_csv)
+    lat = np.radians(meta["latitude"].to_numpy(np.float64))
+    lon = np.radians(meta["longitude"].to_numpy(np.float64))
+
+    dlat = lat[:, None] - lat[None, :]
+    dlon = lon[:, None] - lon[None, :]
+    a = (np.sin(dlat / 2) ** 2
+         + np.cos(lat[:, None]) * np.cos(lat[None, :]) * np.sin(dlon / 2) ** 2)
+    dist = 2 * 6371.0 * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))  # km, [S, S]
+
+    off_diag = ~np.eye(dist.shape[0], dtype=bool)
+    sigma = dist[off_diag].std()
+
+    w = np.exp(-((dist / sigma) ** 2))
+    w[w < threshold] = 0.0
+    w = w / w.sum(axis=1, keepdims=True)  # self-weight (=1) is always kept, so no zero rows
+    return w.astype(np.float32)
+
+
 def make_loader(split, batch_size, shuffle, means, stds):
-    X = normalize_array(split["X"], means, stds)
+    X = build_input_tensor(split, means, stds)
     Y = normalize_array(split["Y"], means, stds)
-
-    X = torch.from_numpy(X).float().unsqueeze(1).permute(0, 1, 3, 2)
-
     Y = torch.from_numpy(Y).float().unsqueeze(-1)
 
     mask = torch.from_numpy(split["valid_mask"]).bool()
@@ -106,10 +169,7 @@ def run_epoch(model, loader, optimizer=None, device="cpu", description=""):
 
 
 def predict_test(model, test_split, batch_size, device, means, stds):
-    X = normalize_array(test_split["X"], means, stds)
-
-    X = torch.from_numpy(X).float()
-    X = X.unsqueeze(1).permute(0, 1, 3, 2)
+    X = build_input_tensor(test_split, means, stds)
 
     loader = DataLoader(
         TensorDataset(X),
@@ -243,7 +303,7 @@ class SpatialGCNBlock(nn.Module):
     The implementation of Graph WaveNet by Wu et al. uses Einstein summation (torch.einsum)
     which handles the multi-dimensional matrix multiplicaiton.
     """
-    def __init__(self, channels, num_sensors, emb_dim=4):
+    def __init__(self, channels, num_sensors, emb_dim=4, a_dist=None):
         super().__init__()
         self.num_sensors = num_sensors
 
@@ -251,15 +311,22 @@ class SpatialGCNBlock(nn.Module):
         self.nodeVec1 = nn.Parameter(torch.rand(num_sensors, emb_dim) * 0.1)
         self.nodeVec2 = nn.Parameter(torch.rand(emb_dim, num_sensors) * 0.1)
 
+        # Fixed, row-normalized distance graph (not learned); moves with .to()
+        # and is saved in the state_dict via register_buffer.
+        if a_dist is None:
+            a_dist = torch.zeros(num_sensors, num_sensors)
+        self.register_buffer("A_dist", a_dist)
+
         self.mlp = nn.Conv2d(in_channels=channels, out_channels=channels, kernel_size=(1,1))
 
     def _propagate(self, x, adj):
         return torch.einsum("ncvt,wv->ncwt", x, adj).contiguous()
-        #return torch.einsum("bcvt,wv->bcwt", x, adj).contiguous()
 
     def forward(self, x):
+        # Diffuse over both the fixed distance graph and the learned adaptive
+        # graph, then mix with a 1x1 conv (Wu et al. 2019).
         adp_adj = F.softmax(F.relu(self.nodeVec1 @ self.nodeVec2), dim=1)
-        prop = self._propagate(x, adp_adj)
+        prop = self._propagate(x, self.A_dist) + self._propagate(x, adp_adj)
         return self.mlp(prop)
 
 
@@ -275,6 +342,7 @@ class GraphWaveNet(nn.Module):
             kernel_size: int = 2,
             dilations: tuple[int, ...] = (1,2),
             emb_dim: int = 4,
+            a_dist=None,
             ):
         super().__init__()
         self.num_sensors = num_sensors
@@ -290,7 +358,7 @@ class GraphWaveNet(nn.Module):
 
         for f in dilations:
             self.tcn_blocks.append(GatedTCNBlock(hidden_dim, kernel_size=kernel_size, dilation=f))
-            self.gcn_blocks.append(SpatialGCNBlock(hidden_dim, num_sensors=num_sensors, emb_dim=emb_dim))
+            self.gcn_blocks.append(SpatialGCNBlock(hidden_dim, num_sensors=num_sensors, emb_dim=emb_dim, a_dist=a_dist))
             self.skip_convs.append(nn.Conv2d(hidden_dim, skip_dim, kernel_size=(1,1)))
 
         # Output head
@@ -335,7 +403,7 @@ def main() -> None:
     batch_size = 32
     seq_len = 12
     num_sensors = 207
-    in_channels = 1
+    in_channels = 4  # 1 speed + 3 time features (tod sin/cos, weekend)
     hidden_dim = 32
     skip_dim = 64
     end_dim = 128
@@ -359,6 +427,11 @@ def main() -> None:
 
     train_loader = make_loader(train, batch_size, shuffle=True, means=means, stds=stds)
 
+    # Fixed distance graph from sensor coordinates, shared by all GCN blocks.
+    a_dist = torch.from_numpy(
+        build_distance_adjacency(REPO_ROOT / "data" / "sensor_metadata.csv")
+    )
+
     model = GraphWaveNet(
             num_sensors=num_sensors,
             in_channels=in_channels,
@@ -369,6 +442,7 @@ def main() -> None:
             kernel_size=kernel_size,
             dilations=(1,2,4,8),
             emb_dim=emb_dim,
+            a_dist=a_dist,
             ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=alpha)
     best_val_loss = float("inf")
