@@ -29,9 +29,25 @@ MODEL_DIR = REPO_ROOT / 'models'
 OUTPUT_DIR = REPO_ROOT / 'outputs'/ 'graph_wavenet'
 
 
-def make_loader(split, batch_size, shuffle):
-    X = np.nan_to_num(split["X"], nan=0.0, posinf=0.0, neginf=0.0)
-    Y = np.nan_to_num(split["Y"], nan=0.0, posinf=0.0, neginf=0.0)
+def calculate_normalization_stats(train_x):
+    """Per-sensor mean and std over the training inputs (NaNs ignored)."""
+    means = np.nanmean(train_x, axis=(0, 1))
+    stds = np.nanstd(train_x, axis=(0, 1))
+    stds = np.maximum(stds, 1e-3)
+    return means.astype(np.float32), stds.astype(np.float32)
+
+
+def normalize_array(values, means, stds):
+    """Per-sensor z-score. NaN -> 0, which equals the sensor mean once
+    normalized -- this is the mean-fill fix, so a fake 0 mph 'jam' is never
+    fed to the graph."""
+    values = (values - means) / stds
+    return np.nan_to_num(values, nan=0.0).astype(np.float32)
+
+
+def make_loader(split, batch_size, shuffle, means, stds):
+    X = normalize_array(split["X"], means, stds)
+    Y = normalize_array(split["Y"], means, stds)
 
     X = torch.from_numpy(X).float().unsqueeze(1).permute(0, 1, 3, 2)
 
@@ -89,13 +105,8 @@ def run_epoch(model, loader, optimizer=None, device="cpu", description=""):
     return total_loss / total_values
 
 
-def predict_test(model, test_split, batch_size, device):
-    X = np.nan_to_num(
-        test_split["X"],
-        nan=0.0,
-        posinf=0.0,
-        neginf=0.0,
-    )
+def predict_test(model, test_split, batch_size, device, means, stds):
+    X = normalize_array(test_split["X"], means, stds)
 
     X = torch.from_numpy(X).float()
     X = X.unsqueeze(1).permute(0, 1, 3, 2)
@@ -111,7 +122,7 @@ def predict_test(model, test_split, batch_size, device):
     model.eval()
 
     with torch.inference_mode():
-        for (x,) in tqdm(loader, desc="Generating test predictions"):
+        for (x,) in tqdm(loader, desc="Predicting", leave=False):
             x = x.to(device, non_blocking=True)
 
             pred = model(x)
@@ -121,7 +132,11 @@ def predict_test(model, test_split, batch_size, device):
             pred = pred.squeeze(-1).cpu().numpy()
             predictions.append(pred)
 
-    return np.concatenate(predictions, axis=0).astype(np.float32)
+    pred = np.concatenate(predictions, axis=0)
+    # Convert back to mph, then clip to the observed speed range (0-70 mph).
+    pred = pred * stds + means
+    pred = np.clip(pred, 0.0, 70.0)
+    return pred.astype(np.float32)
 
 
 @torch.no_grad()
@@ -337,14 +352,12 @@ def main() -> None:
     early_stopping_patience = 6
 
     train = load_split("train")
-    train_loader = make_loader(train, batch_size, shuffle=True)
-    #fit_per_sensor_models(train["X"], train["Y"], train["valid_mask"])
-    #print(f"Fitted independent random forest models (one per sensor).")
-    # x = torch.randn(batch_size, in_channels, num_sensors, seq_len)
-    # y = torch.randn(batch_size, out_steps, num_sensors, 1)
-
     val = load_split("validation")
-    val_loader = make_loader(val, batch_size, shuffle=False)
+
+    # Per-sensor normalization stats, computed from the training inputs only.
+    means, stds = calculate_normalization_stats(train["X"])
+
+    train_loader = make_loader(train, batch_size, shuffle=True, means=means, stds=stds)
 
     model = GraphWaveNet(
             num_sensors=num_sensors,
@@ -368,13 +381,14 @@ def main() -> None:
                 device=device,
                 description=f"Epoch {epoch}/{epochs} [train]",
                 )
-        val_metrics = evaluate_metrics(
-                model,
-                val_loader,
-                device,
-                )
-
-        val_mae = val_metrics["mae"]
+        # Validate on the official masked MAE in mph (predict_test denormalizes
+        # and clips), so model selection matches the reported metric and the
+        # GRU teammate's approach.
+        val_pred = predict_test(model, val, batch_size, device, means, stds)
+        expanded_mask = np.repeat(
+            val["valid_mask"][:, None, :], val_pred.shape[1], axis=1
+        )
+        val_mae = float(np.abs(val_pred - val["Y"])[expanded_mask].mean())
 
         if val_mae < best_val_loss:
             best_val_loss = val_mae
@@ -385,20 +399,17 @@ def main() -> None:
                     "model_state_dict": model.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
                     "MAE": val_mae,
-                    "RMSE": val_metrics["rmse"],
-                    "MAPE": val_metrics["mape"],
+                    "means": means,
+                    "stds": stds,
                 },
                 MODEL_DIR / "graph_wavenet_best.pt",
             )
 
             print(
-                f"\nNew best model found!\n"
-                f"  Epoch: {epoch}\n"
-                f"  Validation MAE:  {val_metrics['mae']:.6f}\n"
-                f"  Validation RMSE: {val_metrics['rmse']:.6f}\n"
-                f"  Validation MAPE: {val_metrics['mape']:.2f}%\n"
-                f"  Saved: graph_wavenet_best.pt\n"
-                )
+                f"\nNew best model found! "
+                f"Epoch {epoch}, validation MAE {val_mae:.4f} mph "
+                f"(saved graph_wavenet_best.pt)\n"
+            )
             epochs_wo_improvement = 0
         else:
             epochs_wo_improvement += 1
@@ -410,9 +421,13 @@ def main() -> None:
 
     best_path = MODEL_DIR / "graph_wavenet_best.pt"
 
+    # weights_only=False: this checkpoint is written by this script and holds
+    # the means/stds numpy arrays, which the default (weights_only=True) in
+    # torch>=2.6 refuses to unpickle.
     checkpoint = torch.load(
             best_path,
             map_location=device,
+            weights_only=False,
             )
     model.load_state_dict(checkpoint["model_state_dict"])
     model.to(device)
@@ -424,6 +439,8 @@ def main() -> None:
         test_split=val,
         batch_size=32,
         device=device,
+        means=means,
+        stds=stds,
     )
 
     print("\nValidation performance(official metrics):")
@@ -441,6 +458,8 @@ def main() -> None:
         test_split=test,
         batch_size=32,
         device=device,
+        means=means,
+        stds=stds,
     )
     build_submission(
         test_pred,
