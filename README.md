@@ -93,6 +93,41 @@ Mean Absolute Error (MAE)
 Lower is better. You may also report RMSE and MAPE in your final report;
 `evaluation/metrics.py` computes all three.
 
+## Results
+
+All figures below are on the **validation set**, using the official scorer
+(`starter_code/evaluate_validation.py` / `evaluation/metrics.py`), masked with
+`valid_mask`, in mph. MAE is also reported at the 5, 15, 30, and 60 minute
+forecast horizons. The final submitted model is the **Graph WaveNet + 3-seed
+ensemble**.
+
+### Model comparison
+
+| Model | MAE | RMSE | MAPE | MAE @5min | @15min | @30min | @60min |
+|---|---|---|---|---|---|---|---|
+| Last-value (persistence) | 3.87 | 7.53 | — | 2.65 | — | — | 4.88 |
+| Linear regression (global) | 3.95 | 7.03 | — | 2.51 | — | — | 5.16 |
+| Ridge regression (per-sensor) | 3.86 | 6.72 | — | 2.46 | — | — | 4.93 |
+| Random forest (per-sensor, speeds only) | 3.63 | 6.66 | — | 2.38 | 3.03 | 3.67 | 4.60 |
+| Random forest (per-sensor, + engineered features) | 3.34 | 6.12 | 9.18% | 2.33 | 2.91 | 3.40 | 4.03 |
+| GRU encoder-decoder | 3.24 | — | — | — | — | — | — |
+| **Graph WaveNet + 3-seed ensemble (final)** | **2.869** | **5.754** | **7.72%** | **2.18** | **2.64** | **2.91** | **3.29** |
+
+### Graph WaveNet ablation
+
+| Variant | MAE | RMSE | MAPE | @5min | @15min | @30min | @60min |
+|---|---|---|---|---|---|---|---|
+| Base (zero-fill, no normalization, no clipping) | 3.172 | 6.483 | 8.55% | 2.32 | 2.84 | 3.19 | 3.78 |
+| + per-sensor normalization + mean-fill + clip 0–70 | 2.936 | 5.935 | 7.96% | 2.20 | 2.67 | 2.97 | 3.43 |
+| + time-of-day / weekend channels | 2.929 | 5.934 | 8.02% | 2.24 | 2.70 | 2.96 | 3.37 |
+| + distance graph | 2.922 | 5.877 | 7.85% | 2.22 | 2.68 | 2.95 | 3.38 |
+| + 3-seed ensemble (final model) | 2.869 | 5.754 | 7.72% | 2.18 | 2.64 | 2.91 | 3.29 |
+
+"—" denotes a metric that was not recorded. The spatial model's advantage over
+the best baseline grows with the forecast horizon (≈0.15 MAE better at 5 min
+versus ≈0.74 better at 60 min), which is the central evidence that spatial
+modeling helps most for long-range forecasts.
+
 ## Getting Started
 
 ```bash
